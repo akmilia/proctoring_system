@@ -1,0 +1,13 @@
+=== СЕССИЯ ПРОКТОРИНГА ===
+Студент: sdv
+Начало сессии: 2026-12-02 21:09:57
+===========================
+
+[21:10:04] WARNING: LOOKING AWAY
+[21:10:05] NORMAL: Student returned to normal
+[21:10:08] WARNING: NO FACE
+[21:10:08] NORMAL: Student returned to normal
+[21:10:09] WARNING: LOOKING AWAY
+[21:10:11] VIOLATION: LOOKING AWAY
+[21:10:11] WARNING: TALKING DETECTED
+[21:10:14] VIOLATION: LOOKING AWAY

@@ -1,0 +1,31 @@
+=== СЕССИЯ ПРОКТОРИНГА ===
+Студент: еуые1
+Начало сессии: 2026-12-02 21:17:49
+===========================
+
+[21:17:54] MANUAL: NO FACE (color segm.)
+[21:17:55] WARNING: LOOKING AWAY
+[21:17:56] NORMAL: Student returned to normal
+[21:17:57] WARNING: LOOKING AWAY
+[21:17:59] VIOLATION: LOOKING AWAY
+[21:18:01] NORMAL: Student returned to normal
+[21:18:10] WARNING: LOOKING AWAY
+[21:18:10] NORMAL: Student returned to normal
+[21:18:13] WARNING: LOOKING AWAY
+[21:18:14] NORMAL: Student returned to normal
+[21:18:16] WARNING: LOOKING AWAY
+[21:18:17] WARNING: TALKING DETECTED
+[21:18:20] VIOLATION: LOOKING AWAY
+[21:18:24] NORMAL: Student returned to normal
+[21:18:27] WARNING: LOOKING AWAY
+[21:18:29] VIOLATION: LOOKING AWAY
+
+===========================
+Конец сессии: 2026-12-02 21:18:33
+Общее время сессии: 39.10 сек.
+Время с нарушениями: 18.77 сек.
+Процент нарушений: 48.0%
+
+=== ИТОГОВЫЙ ВЕРДИКТ ===
+ВЕРДИКТ: КРИТИЧЕСКИЕ НАРУШЕНИЯ!
+Студент вел себя крайне подозрительно. Зафиксированы супер-серьезные нарушения. Требуется вмешательство преподавателя.
