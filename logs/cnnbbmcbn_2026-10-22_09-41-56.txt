@@ -1,0 +1,41 @@
+=== СЕССИЯ ПРОКТОРИНГА ===
+Студент: cnnbbmcbn
+Начало сессии: 2026-10-22 09:41:56
+===========================
+
+[09:42:09] VIOLATION: MULTIPLE FACES
+[09:42:12] NORMAL: Student returned to normal
+[09:42:12] WARNING: LOOKING AWAY
+[09:42:13] NORMAL: Student returned to normal
+[09:42:15] WARNING: LOOKING AWAY
+[09:42:17] NORMAL: Student returned to normal
+[09:42:19] WARNING: NO FACE
+[09:42:21] NORMAL: Student returned to normal
+[09:42:22] WARNING: LOOKING AWAY
+[09:42:22] NORMAL: Student returned to normal
+[09:42:23] WARNING: LOOKING AWAY
+[09:42:25] VIOLATION: LOOKING AWAY
+[09:42:28] NORMAL: Student returned to normal
+[09:42:29] WARNING: LOOKING AWAY
+[09:42:29] СМЕНА РЕЖИМА: УСТНЫЙ (речь разрешена)
+[09:42:29] NORMAL: Student returned to normal
+[09:42:30] WARNING: LOOKING AWAY
+[09:42:32] VIOLATION: LOOKING AWAY
+[09:42:40] NORMAL: Student returned to normal
+[09:42:41] VIOLATION: MULTIPLE FACES
+[09:42:41] NORMAL: Student returned to normal
+[09:42:42] СМЕНА РЕЖИМА: ПИСЬМЕННЫЙ (речь запрещена)
+[09:42:44] WARNING: LOOKING AWAY
+[09:42:44] VIOLATION: MULTIPLE FACES
+[09:42:52] NORMAL: Student returned to normal
+[09:42:56] WARNING: LOOKING AWAY
+
+===========================
+Конец сессии: 2026-10-22 09:42:57
+Общее время сессии: 48.63 сек.
+Время с нарушениями: 31.15 сек.
+Процент нарушений: 64.1%
+
+=== ИТОГОВЫЙ ВЕРДИКТ ===
+ВЕРДИКТ: КРИТИЧЕСКИЕ НАРУШЕНИЯ!
+Студент вел себя крайне подозрительно. Зафиксированы супер-серьезные нарушения. Требуется вмешательство преподавателя.
