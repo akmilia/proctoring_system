@@ -41,10 +41,18 @@ class LoginWindow:
 
     def _build_ui(self):
         main_frame = ttk.Frame(self.root, padding=20)
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        
+        main_frame.pack(fill=tk.BOTH, expand=True) 
         ttk.Label(main_frame, text="Вход в систему", style='Title.TLabel').pack(pady=30)
         ttk.Label(main_frame, text="Введите ФИО студента:").pack(pady=5)
+                 
+                 
+        ttk.Label(main_frame, text="Выберите метод прокторинга:").pack(pady=10)
+        
+        self.method_var = tk.StringVar(value="mediapipe")
+        ttk.Radiobutton(main_frame, text="MediaPipe (точный, с нейросетью)", 
+                       variable=self.method_var, value="mediapipe").pack(anchor=tk.W)
+        ttk.Radiobutton(main_frame, text="Цветовая сегментация (быстрый, без нейросети)", 
+                       variable=self.method_var, value="color").pack(anchor=tk.W) 
         
         self.name_entry = ttk.Entry(main_frame, width=40, font=('Segoe UI', 11))
         self.name_entry.pack(pady=10)
@@ -52,17 +60,20 @@ class LoginWindow:
         self.name_entry.bind('<Return>', lambda e: self.start_session())
         
         ttk.Button(main_frame, text="Начать сессию", style='Green.TButton', 
-                  command=self.start_session).pack(pady=20)
-
+                  command=self.start_session).pack(pady=20) 
+        
     def start_session(self):
         name = self.name_entry.get().strip()
+        method = self.method_var.get()
         if not name:
             messagebox.showerror("Ошибка", "Пожалуйста, введите ФИО!")
             return
         self.root.destroy()
         main_root = tk.Tk()
-        MainWindow(main_root, name)
+        MainWindow(main_root, name, method)  # <-- передаём метод
         main_root.mainloop()
+
+
 
 
 class MainWindow:
@@ -74,7 +85,10 @@ class MainWindow:
         
         self.frame_queue = queue.Queue(maxsize=2)
         self.log_queue = queue.Queue(maxsize=200)
-        self.engine = ProctorEngine(student_name, self.frame_queue, self.log_queue)
+        if method == "mediapipe":
+            self.engine = ProctorEngineMediaPipe(student_name, self.frame_queue, self.log_queue)
+        else:
+            self.engine = ProctorEngineColor(student_name, self.frame_queue, self.log_queue)
         self.engine.start()
         
         self._setup_styles()
@@ -174,4 +188,112 @@ class MainWindow:
         if not messagebox.askyesno("Завершение", "Вы уверены, что хотите завершить сессию?"):
             return
         self.engine.stop()
-        self.root.destroy()
+        self.root.destroy() 
+        
+        
+class ProctorEngineColor(threading.Thread):
+    """
+    Детекция аномалий через цветовую сегментацию кожи.
+    
+    Алгоритм:
+    1. Каждый кадр: RGB -> YCbCr -> маска кожи -> морфология -> связные компоненты
+    2. Если площадь самого большого пятна < MANUAL_MIN_AREA → "ЛИЦО НЕ ОБНАРУЖЕНО"
+    3. Если центр пятна смещён за пределы 30-70% по X или 20-80% по Y → "ОТВЛЕЧЕНИЕ"
+    4. Калибровка: первые 3 секунды запоминаем центр пятна как "норму"
+    """
+    
+    MANUAL_EVERY = 5  # анализ каждые 5 кадров
+    MANUAL_MIN_AREA = 0.02  # минимальная доля кадра
+    CENTER_X_MIN = 0.30  # левая граница нормы
+    CENTER_X_MAX = 0.70  # правая граница нормы
+    CENTER_Y_MIN = 0.20  # верхняя граница нормы
+    CENTER_Y_MAX = 0.80  # нижняя граница нормы
+    CALIBRATION_DURATION = 3.0  # секунд калибровки
+    TIME_WARNING = 1.5
+    TIME_VIOLATION = 3.5
+    
+    def __init__(self, student_name, frame_queue, log_queue):
+        super().__init__(daemon=True)
+        # ... инициализация ...
+        self.calibration_done = False
+        self.zero_cx = 0.5  # нормализованный центр X
+        self.zero_cy = 0.5  # нормализованный центр Y
+    
+    def run(self):
+        # Фаза калибровки
+        self._run_calibration()
+        
+        # Основной цикл
+        while self.running:
+            success, image = cap.read()
+            if not success:
+                continue
+            
+            h, w, _ = image.shape
+            rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            
+            # Цветовой анализ
+            small = dip.downscale_manual(rgb_image, 4)
+            ratio, center, bbox = dip.analyze_face_presence(small)
+            
+            status = "NORMAL"
+            status_color = (0, 255, 0)
+            
+            if ratio < self.MANUAL_MIN_AREA or center is None:
+                # Лицо не обнаружено
+                if no_face_start_time is None:
+                    no_face_start_time = current_time
+                else:
+                    duration = current_time - no_face_start_time
+                    if duration > self.TIME_VIOLATION:
+                        status = "НАРУШЕНИЕ: ЛИЦО НЕ ОБНАРУЖЕНО"
+                        status_color = (0, 0, 255)
+                    elif duration > self.TIME_WARNING:
+                        status = "ВНИМАНИЕ: ЛИЦО НЕ ОБНАРУЖЕНО"
+                        status_color = (0, 165, 255)
+            else:
+                no_face_start_time = None
+                # Проверка отвлечения
+                hs, ws = small.shape[:2]
+                nx, ny = center[0] / ws, center[1] / hs
+                
+                # Отклонение от калиброванного центра
+                dx = abs(nx - self.zero_cx)
+                dy = abs(ny - self.zero_cy)
+                
+                if dx > 0.15 or dy > 0.15:  # пороги смещения
+                    if bad_pose_start_time is None:
+                        bad_pose_start_time = current_time
+                    duration = current_time - bad_pose_start_time
+                    if duration > self.TIME_VIOLATION:
+                        status = "НАРУШЕНИЕ: ОТВЛЕЧЕНИЕ ВЗГЛЯДА"
+                        status_color = (0, 0, 255)
+                    elif duration > self.TIME_WARNING:
+                        status = "ВНИМАНИЕ: ОТВЛЕЧЕНИЕ ВЗГЛЯДА"
+                        status_color = (0, 165, 255)
+                else:
+                    bad_pose_start_time = None
+            
+            # Отрисовка
+            if bbox is not None:
+                x0 = int(bbox[0] * w / ws)
+                y0 = int(bbox[1] * h / hs)
+                x1 = int(bbox[2] * w / ws)
+                y1 = int(bbox[3] * h / hs)
+                cv2.rectangle(image, (x0, y0), (x1, y1), (255, 0, 255), 2)
+            
+            # Статус-бар
+            cv2.rectangle(image, (0, 0), (w, 50), status_color, -1)
+            cv2.putText(image, status, (20, 35),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            
+            # Метрики
+            cv2.putText(image, f"Площадь: {ratio:.3f}", (20, 80),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+            if center is not None:
+                cv2.putText(image, f"Центр: ({nx:.2f}, {ny:.2f})", (20, 105),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+                cv2.putText(image, f"Отклонение: ({dx:.2f}, {dy:.2f})", (20, 130),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+            
+            self.frame_queue.put(image)

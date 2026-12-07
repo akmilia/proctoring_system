@@ -3,16 +3,18 @@
 
 Отвечает за:
 - Захват видеопотока с веб-камеры;
+- Калибровку "прямого взгляда" в начале сессии (3 секунды);
 - Детекцию лиц и landmarks через MediaPipe FaceLandmarker;
 - Вычисление позы головы (yaw/pitch/roll) методом solvePnP;
+- Детекцию отвлечения взгляда относительно калиброванного нуля;
 - Анализ состояния глаз через ручной LBP-алгоритм (dip_lbp);
 - Анализ присутствия/положения лица через цветовую сегментацию (dip_manual);
+- Детектор освещения (предупреждение о плохом свете);
 - Детекцию речи по blendshape jawOpen;
-- Формирование журнала событий и итогового ОЦЕНКАа.
+- Формирование журнала событий и итогового вердикта.
 
 Работает в отдельном потоке (threading.Thread), общается с GUI
-через два queue.Queue: frame_queue (кадры для отображения) и
-log_queue (события для журнала).
+через два queue.Queue: frame_queue (кадры) и log_queue (события).
 """
 
 import cv2
@@ -32,9 +34,9 @@ import dip_lbp as lbp
 import dip_manual as dip
 
 
-# ---------------------------------------------------------------------------
+
 # Константы модели головы (3D-точки в мм, стандартная антропометрическая модель)
-# ---------------------------------------------------------------------------
+
 MODEL_POINTS = np.array([
     (0.0, 0.0, 0.0),          # кончик носа
     (0.0, -330.0, -65.0),     # подбородок
@@ -103,44 +105,47 @@ class ProctorEngine(threading.Thread):
     """
     Поток обработки видеопотока прокторинга.
 
-    Атрибуты конфигурации (можно менять из GUI):
-        is_oral_mode        — режим устного экзамена (речь разрешена).
-        YAW_THRESHOLD       — порог по yaw для детекции отвлечения (градусы).
-        PITCH_THRESHOLD     — порог по pitch.
-        TIME_WARNING        — время до статуса "ВНИМАНИЕ" (сек).
-        TIME_VIOLATION      — время до статуса "НАРУШЕНИЕ" (сек).
-        MOUTH_OPEN_THRESHOLD— порог blendshape jawOpen.
-        LBP_EVERY           — частота анализа глаз (каждый N-й кадр).
-        MANUAL_EVERY        — частота цветового анализа (каждый N-й кадр).
-        SLEEP_MIN_SEC       — минимальное время закрытых глаз для нарушения.
-        BLINK_MAX_SEC       — максимальное время моргания (не нарушение).
+    Ключевые особенности:
+    - Калибровка "нулевого положения" головы в начале сессии (3 сек);
+    - Детекция отклонений относительно калиброванного нуля;
+    - Два ручных метода ЦОИ (LBP для глаз + цветовая сегментация);
+    - Детектор плохого освещения.
     """
 
-    # --- Пороги детекции позы головы ---
-    YAW_THRESHOLD = 20.0
-    PITCH_THRESHOLD = 15.0
-    TIME_WARNING = 1.0
-    TIME_VIOLATION = 3.0
+    # --- Пороги детекции позы головы (после калибровки) ---
+    YAW_THRESHOLD = 30.0       # было 20.0 — слишком чувствительно
+    PITCH_THRESHOLD = 25.0     # было 15.0
+    TIME_WARNING = 1.5         # секунд до статуса "ВНИМАНИЕ"
+    TIME_VIOLATION = 3.5       # секунд до статуса "НАРУШЕНИЕ"
 
     # --- Пороги детекции речи ---
     MOUTH_OPEN_THRESHOLD = 0.3
 
-    # --- Частота ручных алгоритмов ЦОИ ---
-    LBP_EVERY = 10      # анализ глаз
-    MANUAL_EVERY = 15    # цветовая сегментация
+    # --- Частота ручных алгоритмов ЦОИ (увеличено для скорости) ---
+    LBP_EVERY = 5             # анализ глаз каждый 10-й кадр
+    MANUAL_EVERY = 8          # цветовая сегментация каждый 15-й кадр
 
     # --- Временные пороги для глаз ---
     SLEEP_MIN_SEC = 2.0
     BLINK_MAX_SEC = 0.25
 
-    # --- Минимальная доля кадра, которую должно занимать кожное пятно ---
+    # --- Минимальная доля кадра для цветового анализа ---
     MANUAL_MIN_AREA = 0.02
+
+    # --- Порог яркости для детектора освещения ---
+    LIGHT_THRESHOLD = 40       # средняя яркость Y ниже этого — темно
+
+    # --- Длительность калибровки в начале сессии ---
+    CALIBRATION_DURATION = 3.0  # секунд
+
+    # --- Окно сглаживания yaw/pitch ---
+    SMOOTH_WINDOW = 15         # было 5
 
     def __init__(self, student_name, frame_queue, log_queue):
         """
         Args:
             student_name: ФИО студента (для имени файла лога).
-            frame_queue: queue.Queue для передачи обработанных кадров в GUI.
+            frame_queue: queue.Queue для передачи кадров в GUI (maxsize=2).
             log_queue:   queue.Queue для передачи событий в журнал GUI.
         """
         super().__init__(daemon=True)
@@ -151,22 +156,30 @@ class ProctorEngine(threading.Thread):
 
         self.is_oral_mode = False
 
-        # Счётчики и состояния для LBP-анализа глаз
+        # --- Состояния для LBP-анализа глаз ---
         self.lbp_counter = 0
         self.eyes_closed_since = None
         self.eye_state_last = "OPEN"
-        self.metrics = {}  # метрики для отображения на видео
+        self.metrics = {}
 
-        # Счётчики и состояния для цветового анализа
+        # --- Состояния для цветового анализа ---
         self.manual_counter = 0
         self.manual_last_state = "NORMAL"
 
-        # Таймеры сессии
+        # --- Калибровка "прямого взгляда" ---
+        self.calibration_done = False
+        self.zero_yaw = 0.0
+        self.zero_pitch = -85.0  # дефолт, если калибровка не удалась
+
+        # --- Детектор освещения ---
+        self.light_warning_logged = False
+
+        # --- Таймеры сессии ---
         self.session_start_time = time.time()
         self.violation_time = 0.0
         self.last_frame_time = time.time()
 
-        # Подготовка файла логов
+        # --- Подготовка файла логов ---
         if not os.path.exists("logs"):
             os.makedirs("logs")
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -183,9 +196,9 @@ class ProctorEngine(threading.Thread):
         )
         self._log_file.flush()
 
-    # ------------------------------------------------------------------
+   
     # Публичные методы управления
-    # ------------------------------------------------------------------
+   
 
     def stop(self):
         """Остановить поток обработки (вызывается из GUI)."""
@@ -219,12 +232,12 @@ class ProctorEngine(threading.Thread):
             self._log_file.write(log_msg + "\n")
             self._log_file.flush()
 
-    # ------------------------------------------------------------------
+   
     # Основной цикл потока
-    # ------------------------------------------------------------------
+   
 
     def run(self):
-        """Точка входа потока: захват камеры, детекция, анализ, отрисовка."""
+        """Точка входа потока: калибровка -> захват камеры -> анализ -> отрисовка."""
         base_options = python.BaseOptions(model_asset_path='face_landmarker.task')
         options = vision.FaceLandmarkerOptions(
             base_options=base_options,
@@ -233,19 +246,22 @@ class ProctorEngine(threading.Thread):
         )
         detector = vision.FaceLandmarker.create_from_options(options)
 
-        # Состояния детекции
-        bad_pose_start_time = None
-        no_face_start_time = None
-        yaw_history = deque(maxlen=5)
-        pitch_history = deque(maxlen=5)
-        mouth_history = deque(maxlen=30)
-        last_mouth_state = False
-        last_logged_status = "NORMAL"
-
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
             self.log_event("ОШИБКА: не удалось открыть камеру")
             return
+
+        # --- ФАЗА КАЛИБРОВКИ: запоминаем "прямой взгляд" ---
+        self._run_calibration(cap, detector)
+
+        # --- ОСНОВНОЙ ЦИКЛ ОБРАБОТКИ ---
+        bad_pose_start_time = None
+        no_face_start_time = None
+        yaw_history = deque(maxlen=self.SMOOTH_WINDOW)
+        pitch_history = deque(maxlen=self.SMOOTH_WINDOW)
+        mouth_history = deque(maxlen=30)
+        last_mouth_state = False
+        last_logged_status = "NORMAL"
 
         self.session_start_time = time.time()
         self.last_frame_time = time.time()
@@ -263,6 +279,19 @@ class ProctorEngine(threading.Thread):
                 delta_time = current_time - self.last_frame_time
                 self.last_frame_time = current_time
 
+                # --- Детектор освещения (по средней яркости) ---
+                gray_for_light = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                brightness = float(gray_for_light.mean())
+
+                if brightness < self.LIGHT_THRESHOLD and not self.light_warning_logged:
+                    self.light_warning_logged = True
+                    self.log_event(
+                        f"ВНИМАНИЕ: ПЛОХОЕ ОСВЕЩЕНИЕ (яркость={brightness:.0f}). "
+                        f"Включите свет для корректной работы!"
+                    )
+                if brightness >= self.LIGHT_THRESHOLD + 10:
+                    self.light_warning_logged = False
+
                 # --- Детекция лиц через MediaPipe ---
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
                 detection_result = detector.detect(mp_image)
@@ -272,6 +301,7 @@ class ProctorEngine(threading.Thread):
                 is_talking = False
                 jaw_open_value = 0.0
                 yaw = pitch = 0.0
+                yaw_dev = pitch_dev = 0.0
 
                 num_faces = (
                     len(detection_result.face_landmarks)
@@ -314,16 +344,20 @@ class ProctorEngine(threading.Thread):
                     yaw = sum(yaw_history) / len(yaw_history)
                     pitch = sum(pitch_history) / len(pitch_history)
 
+                    # Отклонение от калиброванного нуля
+                    yaw_dev = abs(yaw - self.zero_yaw)
+                    pitch_dev = abs(pitch - self.zero_pitch)
+
                     # Отрисовка опорных точек
                     for idx in LANDMARK_INDICES:
                         x = int(face_landmarks[idx].x * w)
                         y = int(face_landmarks[idx].y * h)
                         cv2.circle(image, (x, y), 2, (0, 0, 255), -1)
 
-                    # --- Ручной LBP-анализ глаз  ---
-                    # self.lbp_counter += 1
-                    # if self.lbp_counter % self.LBP_EVERY == 0:
-                    #     self._analyze_eyes_lbp(rgb_image, face_landmarks, image, w, h)
+                    # --- Ручной LBP-анализ глаз ---
+                    self.lbp_counter += 1
+                    if self.lbp_counter % self.LBP_EVERY == 0:
+                        self._analyze_eyes_lbp(rgb_image, face_landmarks, image, w, h)
 
                     # --- Ручной цветовой анализ присутствия лица ---
                     self.manual_counter += 1
@@ -351,8 +385,8 @@ class ProctorEngine(threading.Thread):
                         last_mouth_state = False
                         mouth_history.clear()
 
-                    # --- Детекция отвлечения взгляда ---
-                    if abs(yaw) > self.YAW_THRESHOLD or abs(pitch) > self.PITCH_THRESHOLD:
+                    # --- Детекция отвлечения взгляда (по отклонению от нуля) ---
+                    if yaw_dev > self.YAW_THRESHOLD or pitch_dev > self.PITCH_THRESHOLD:
                         if bad_pose_start_time is None:
                             bad_pose_start_time = current_time
                         duration = current_time - bad_pose_start_time
@@ -384,28 +418,97 @@ class ProctorEngine(threading.Thread):
 
                 # --- Отрисовка оверлея ---
                 self._draw_overlay(image, w, h, status, status_color,
-                                   num_faces, yaw, pitch, jaw_open_value,
-                                   mouth_history)
+                                   num_faces, yaw, pitch, yaw_dev, pitch_dev,
+                                   jaw_open_value, mouth_history, brightness)
 
-                self.frame_queue.put(image)
+                # Отправка кадра в GUI (неблокирующая, с ограничением очереди)
+                try:
+                    self.frame_queue.put_nowait(image)
+                except queue.Full:
+                    try:
+                        self.frame_queue.get_nowait()
+                        self.frame_queue.put_nowait(image)
+                    except queue.Empty:
+                        pass
 
         finally:
             cap.release()
             self._finalize_log()
 
-    # ------------------------------------------------------------------
+   
+    # Калибровка "прямого взгляда"
+   
+
+    def _run_calibration(self, cap, detector):
+        """
+        В течение CALIBRATION_DURATION секунд собирает позу головы
+        и вычисляет средние yaw/pitch как "ноль". Показывает обратный
+        отсчёт на видео.
+        """
+        self.log_event("КАЛИБРОВКА: смотрите прямо в камеру 3 секунды...")
+        calib_start = time.time()
+        calib_yaw_buf = []
+        calib_pitch_buf = []
+
+        while self.running and (time.time() - calib_start) < self.CALIBRATION_DURATION:
+            success, image = cap.read()
+            if not success:
+                continue
+
+            h, w, _ = image.shape
+            rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
+            detection_result = detector.detect(mp_image)
+
+            if detection_result.face_landmarks and len(detection_result.face_landmarks) == 1:
+                fl = detection_result.face_landmarks[0]
+                raw_pitch, raw_yaw, _ = get_head_pose(fl, w, h)
+                calib_yaw_buf.append(raw_yaw)
+                calib_pitch_buf.append(raw_pitch)
+
+            # Обратный отсчёт на видео
+            remaining = max(0.0, self.CALIBRATION_DURATION - (time.time() - calib_start))
+            cv2.rectangle(image, (0, 0), (w, 80), (255, 165, 0), -1)  # оранжевый
+            cv2.putText(image, f"КАЛИБРОВКА: смотрите прямо ({remaining:.1f}с)",
+                        (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+            cv2.putText(image, f"Собрано кадров: {len(calib_yaw_buf)}",
+                        (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+            try:
+                self.frame_queue.put_nowait(image)
+            except queue.Full:
+                pass
+            time.sleep(0.03)
+
+        # Вычисляем "ноль"
+        if len(calib_yaw_buf) >= 10:
+            self.zero_yaw = sum(calib_yaw_buf) / len(calib_yaw_buf)
+            self.zero_pitch = sum(calib_pitch_buf) / len(calib_pitch_buf)
+            self.calibration_done = True
+            self.log_event(
+                f"КАЛИБРОВКА ЗАВЕРШЕНА: ноль yaw={self.zero_yaw:.1f}, "
+                f"pitch={self.zero_pitch:.1f}"
+            )
+        else:
+            # Дефолтные значения, если калибровка не удалась
+            self.zero_yaw = 0.0
+            self.zero_pitch = -85.0
+            self.calibration_done = True
+            self.log_event(
+                f"КАЛИБРОВКА ПРЕРВАНА: использован дефолтный ноль "
+                f"yaw=0, pitch={self.zero_pitch}"
+            )
+
+   
     # Приватные методы анализа
-    # ------------------------------------------------------------------
+   
 
     def _analyze_eyes_lbp(self, rgb_image, face_landmarks, image, w, h):
         """
         Анализ состояния глаз через ручной uniform-LBP алгоритм.
 
         Детектирует закрытые глаза по резкому росту доли "плоских"
-        LBP-кодов (00000000 / 11111111) и падению энтропии гистограммы
-        в патче вокруг глаза.
-
-        Результат пишется в self.metrics и визуализируется рамками на image.
+        LBP-кодов (00000000 / 11111111) и падению энтропии гистограммы.
         """
         gray = lbp.rgb_to_gray_manual(rgb_image)
         res = lbp.analyze_eyes(gray, face_landmarks)
@@ -440,7 +543,7 @@ class ProctorEngine(threading.Thread):
         self.metrics["eye_flat_r"]= res["right"]["flat"] if res["right"] else 0.0
         self.metrics["eye_asym"]  = res["asym"]
 
-        # Рамки вокруг глаз
+        # Рамки вокруг глаз (зелёная = открыт, красная = закрыт)
         for feat, name in ((res["left"], "Л"), (res["right"], "П")):
             if feat is None:
                 continue
@@ -457,10 +560,7 @@ class ProctorEngine(threading.Thread):
         Анализ присутствия и положения лица через ручную цветовую
         сегментацию кожи (RGB->YCbCr + порог + морфология + связные компоненты).
 
-        Независимый от MediaPipe "второй канал" проверки:
-        - если площадь кожного пятна < MANUAL_MIN_AREA — "лицо не обнаружено";
-        - если центр пятна ушёл за пределы 20–80% по X или ниже 80% по Y —
-          "лицо смещено" (студент наклонился к телефону/шпаргалке).
+        Независимый от MediaPipe "второй канал" проверки.
         """
         small = dip.downscale_manual(rgb_image, 4)
         ratio, center, bbox = dip.analyze_face_presence(small)
@@ -488,12 +588,13 @@ class ProctorEngine(threading.Thread):
             y1 = int(bbox[3] * h / hs)
             cv2.rectangle(image, (x0, y0), (x1, y1), (255, 0, 255), 2)
 
-    # ------------------------------------------------------------------
+   
     # Отрисовка
-    # ------------------------------------------------------------------
+   
 
     def _draw_overlay(self, image, w, h, status, status_color,
-                      num_faces, yaw, pitch, jaw_open_value, mouth_history):
+                      num_faces, yaw, pitch, yaw_dev, pitch_dev,
+                      jaw_open_value, mouth_history, brightness):
         """Рисует статус-бар и метрики поверх кадра."""
         # Статус-бар сверху
         cv2.rectangle(image, (0, 0), (w, 50), status_color, -1)
@@ -506,8 +607,8 @@ class ProctorEngine(threading.Thread):
         y = 80
         step = 25
         lines = [
-            f"Поворот (Yaw): {int(yaw)}",
-            f"Наклон (Pitch): {int(pitch)}",
+            f"Поворот (Yaw): {int(yaw)}  (откл: {yaw_dev:.1f})",
+            f"Наклон (Pitch): {int(pitch)}  (откл: {pitch_dev:.1f})",
             f"Открытие рта: {jaw_open_value:.2f}",
         ]
         if not self.is_oral_mode:
@@ -530,12 +631,18 @@ class ProctorEngine(threading.Thread):
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2)
             y += step
 
-    # ------------------------------------------------------------------
+        # Предупреждение о плохом освещении внизу
+        if brightness < self.LIGHT_THRESHOLD:
+            cv2.rectangle(image, (0, h - 40), (w, h), (0, 165, 255), -1)
+            cv2.putText(image, "ВКЛЮЧИТЕ СВЕТ!", (20, h - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+
+   
     # Завершение
-    # ------------------------------------------------------------------
+   
 
     def _finalize_log(self):
-        """Записывает итоговый ОЦЕНКА и закрывает файл лога."""
+        """Записывает итоговый вердикт и закрывает файл лога."""
         total = time.time() - self.session_start_time
         percent = (self.violation_time / total * 100) if total > 0 else 0.0
 
@@ -546,18 +653,18 @@ class ProctorEngine(threading.Thread):
             f.write(f"Общее время сессии: {total:.2f} сек.\n")
             f.write(f"Время с нарушениями: {self.violation_time:.2f} сек.\n")
             f.write(f"Процент нарушений: {percent:.1f}%\n\n")
-            f.write("=== ИТОГОВАЯ ОЦЕНКА ===\n")
+            f.write("=== ИТОГОВЫЙ ВЕРДИКТ ===\n")
             if percent > 35.0:
-                f.write("ОЦЕНКА: КРИТИЧЕСКИЕ НАРУШЕНИЯ!\n")
+                f.write("ВЕРДИКТ: КРИТИЧЕСКИЕ НАРУШЕНИЯ!\n")
                 f.write("Студент вел себя крайне подозрительно. "
                         "Зафиксированы серьезные нарушения. "
                         "Требуется вмешательство преподавателя.\n")
             elif percent > 20.0:
-                f.write("ОЦЕНКА: ПОДОЗРИТЕЛЬНОЕ ПОВЕДЕНИЕ.\n")
+                f.write("ВЕРДИКТ: ПОДОЗРИТЕЛЬНОЕ ПОВЕДЕНИЕ.\n")
                 f.write("Рекомендуется обратить внимание на записи "
                         "с нарушениями.\n")
             else:
-                f.write("ОЦЕНКА: НАРУШЕНИЙ НЕ ВЫЯВЛЕНО.\n")
+                f.write("ВЕРДИКТ: НАРУШЕНИЙ НЕ ВЫЯВЛЕНО.\n")
                 f.write("Студент вел себя в пределах нормы.\n")
             f.flush()
             f.close()
